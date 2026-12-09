@@ -76,7 +76,7 @@ def test_syntax_failure_feedback(pytester: pytest.Pytester, source_kind: str) ->
 
     assert results["gradable"] is False
     assert "score" not in results
-    assert [test["test_id"] for test in results["tests"]] == ["test_submission.py::test_independent"]
+    assert results["tests"] == []
     if source_kind in {"trailing", "setup"}:
         assert "internal error" in results["message"]
         assert "instructor_only" not in json.dumps(results)
