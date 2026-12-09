@@ -5,10 +5,14 @@ import sys
 from enum import StrEnum
 from typing import Any
 from typing import Literal
+from typing import NotRequired
 from typing import TypedDict
 
 import dill
 import pytest
+
+from ._source_feedback import SourceRange
+from ._source_feedback import SyntaxDiagnostic
 
 
 def format_value(value: Any, *, max_len: int = 200) -> str:
@@ -153,6 +157,7 @@ class StudentFunctionResponse(TypedDict):
 class ProcessStartRequest(TypedDict):
     message_type: Literal[MessageType.START]
     student_code: str
+    source_ranges: list[SourceRange]
     student_file_name: str
     setup_code: str | None
     initialization_timeout: float
@@ -185,6 +190,7 @@ class ProcessStartResponse(TypedDict):
     execution_error: str | None
     execution_message: str | None
     execution_traceback: str
+    syntax_diagnostic: NotRequired[SyntaxDiagnostic]
 
 
 def serialize_object_unsafe(obj: object) -> str:

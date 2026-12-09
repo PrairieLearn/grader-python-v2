@@ -52,6 +52,8 @@ autograder_config = ConfigObject(
 | `"message"` | Exception name + first line of message |
 | `"traceback"` | Full exception with traceback |
 
+When feedback includes a traceback from wrapped code, it points to the original submission line or notebook cell.
+
 Per-test markers override the global setting:
 
 ```python
@@ -102,7 +104,7 @@ inputs fail without running. See [Checking Many Inputs](quick_start.md#checking-
 
 ### Ungradable Submission Detection
 
-When student code has a `SyntaxError`, the grader marks the submission as **ungradable** (`"gradable": false` in results). The student sees the syntax error without test results and keeps their grading attempt. Any tests that ran are listed in the staff log.
+When student code has a `SyntaxError`, the grader marks the submission as **ungradable** (`"gradable": false` in results), which preserves the student's grading attempt. The feedback points to the original submission line or notebook cell when Python provides a location. The student sees the syntax error without test results. Any tests that ran are listed in the staff log. Syntax errors whose cause cannot be determined at the boundary between the submission and grading code are always ungradable.
 
 ```python
 # Opt out if you want syntax errors to score 0 instead:
