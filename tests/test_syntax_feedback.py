@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from pytest_prairielearn_grader._syntax_feedback import SourceRange
-from pytest_prairielearn_grader._syntax_feedback import syntax_diagnostic
+from pytest_prairielearn_grader._source_feedback import SourceRange
+from pytest_prairielearn_grader._source_feedback import syntax_diagnostic
 
 pytest_plugins = ("pytester",)
 

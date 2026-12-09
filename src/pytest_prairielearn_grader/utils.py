@@ -11,8 +11,8 @@ from typing import TypedDict
 import dill
 import pytest
 
-from ._syntax_feedback import SourceRange
-from ._syntax_feedback import SyntaxDiagnostic
+from ._source_feedback import SourceRange
+from ._source_feedback import SyntaxDiagnostic
 
 
 def format_value(value: Any, *, max_len: int = 200) -> str:

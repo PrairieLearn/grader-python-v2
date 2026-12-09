@@ -1,5 +1,6 @@
-"""Translate compiler locations in generated source to student-facing diagnostics."""
+"""Translate locations in generated source to student-facing diagnostics."""
 
+import linecache
 import re
 import traceback
 import warnings
@@ -14,6 +15,11 @@ class SourceRange(NamedTuple):
     end: int
     name: str
     grader_code: bool = False
+
+
+class SourceMap(NamedTuple):
+    filename: str
+    ranges: list[SourceRange]
 
 
 class SyntaxDiagnostic(TypedDict):
@@ -45,6 +51,46 @@ _LINE_REFERENCE = re.compile(r"(?P<prefix> on line | at line )(?P<line>[0-9]+)(?
 
 def _range_at_line(ranges: list[SourceRange], line: int) -> SourceRange | None:
     return next((part for part in ranges if part.start <= line <= part.end), None)
+
+
+def _remap_frame(frame: traceback.FrameSummary, source_map: SourceMap) -> traceback.FrameSummary | None:
+    if frame.filename != source_map.filename or frame.lineno is None:
+        return frame
+
+    span = _range_at_line(source_map.ranges, frame.lineno)
+    if span is None or span.grader_code:
+        return None
+
+    offset = span.start - 1
+    filename = frame.filename if offset == 0 and span.name == Path(frame.filename).name else span.name
+    if frame.end_lineno is not None and frame.end_lineno > span.end:
+        # An expression can span two source ranges. Show only its first line in the submission.
+        return traceback.FrameSummary(filename, frame.lineno - offset, frame.name, line=linecache.getline(frame.filename, frame.lineno))
+
+    # Load the source from the compiled file's line cache before changing the location.
+    _ = frame.line
+    frame.filename = filename
+    frame.lineno -= offset
+    if frame.end_lineno is not None:
+        frame.end_lineno -= offset
+    return frame
+
+
+def format_runtime_traceback(error: BaseException, source_map: SourceMap | None) -> str:
+    if source_map is None:
+        return "".join(traceback.format_exception(error, limit=-1))
+
+    summary = traceback.TracebackException.from_exception(error, limit=-1)
+    pending = [summary]
+    while pending:
+        current = pending.pop()
+        current.stack[:] = [mapped for frame in current.stack if (mapped := _remap_frame(frame, source_map)) is not None]
+        pending.extend(current.exceptions or [])
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return "".join(summary.format())
 
 
 def _probe_syntax(source: str, filename: str) -> SyntaxError | None:

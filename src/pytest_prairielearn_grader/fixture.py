@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 from typing import NamedTuple
 
+from ._source_feedback import SourceRange
 from ._student_code_runner import _serve
-from ._syntax_feedback import SourceRange
 from .json_utils import from_json
 from .utils import FunctionStatusCode
 from .utils import MessageType

@@ -52,6 +52,8 @@ autograder_config = ConfigObject(
 | `"message"` | Exception name + first line of message |
 | `"traceback"` | Full exception with traceback |
 
+When feedback includes a traceback from wrapped code, it points to the original submission line or notebook cell.
+
 Per-test markers override the global setting:
 
 ```python
