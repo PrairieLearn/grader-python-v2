@@ -57,5 +57,40 @@ def test_runtime_traceback_keeps_instructor_source_out_of_feedback(pytester: pyt
     pytester.runpytest(test_file)
     results = json.loads((pytester.path / "autograder_results.json").read_text(encoding="utf-8"))
     (test,) = results["tests"]
+    assert 'File "student_code.py", line 2, in divide\n    return helper()' in test["message"]
     assert "ZeroDivisionError: division by zero" in test["message"]
     assert "instructor_only" not in test["message"]
+
+
+@pytest.mark.parametrize("workspace", [False, True], ids=["python", "workspace"])
+def test_runtime_traceback_shows_student_line_when_library_raises(pytester: pytest.Pytester, workspace: bool) -> None:
+    sandbox = "workspace_sandbox" if workspace else "sandbox"
+    function = "settings_parser.parse" if workspace else "parse"
+    test_file = pytester.makepyfile(
+        test_library_error=f"""
+        from pytest_prairielearn_grader import ConfigObject
+
+        autograder_config = ConfigObject(output_level="friendly", workspace_mode={workspace})
+
+        def test_run({sandbox}):
+            {sandbox}.query_function({function!r}, "{{mode: 1}}")
+        """
+    )
+    test_dir = pytester.mkdir(test_file.stem)
+    code = "import json\n\n\ndef parse(text):\n    return json.loads(text)\n"
+    if workspace:
+        (test_dir / "student").mkdir()
+        filename = "settings_parser.py"
+        (test_dir / "student" / filename).write_text(code, encoding="utf-8")
+    else:
+        filename = "student_code.py"
+        (test_dir / filename).write_text(code, encoding="utf-8")
+
+    pytester.runpytest(test_file)
+    results = json.loads((pytester.path / "autograder_results.json").read_text(encoding="utf-8"))
+    (test,) = results["tests"]
+    assert f'{filename}", line 5, in parse\n    return json.loads(text)' in test["message"]
+    assert 'decoder.py", line' in test["message"]
+    assert "JSONDecodeError" in test["message"]
+    assert "_student_code_runner.py" not in test["message"]
+    assert "concurrent" not in test["message"]
