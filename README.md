@@ -102,7 +102,7 @@ inputs fail without running. See [Checking Many Inputs](quick_start.md#checking-
 
 ### Ungradable Submission Detection
 
-When student code has a `SyntaxError`, the submission is automatically marked as **ungradable** (`"gradable": false` in results). This means the student does not lose a grading attempt and sees a clear error message.
+When student code has a `SyntaxError`, the grader marks the submission as **ungradable** (`"gradable": false` in results), which preserves the student's grading attempt. The feedback points to the original submission line or notebook cell when Python provides a location. Tests blocked by the syntax error are omitted from the test results.
 
 ```python
 # Opt out if you want syntax errors to score 0 instead:
