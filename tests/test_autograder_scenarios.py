@@ -132,8 +132,10 @@ def test_autograder_scenario_with_pytester(pytester: pytest.Pytester, scenario_d
                 f"Message mismatch: expected '{expected_data_obj['message']}' in '{results_obj['message']}'"
             )
 
-        # For ungradable submissions, we only check pytest outcomes if specified
-        if "tests" in expected_data_obj:
+        # A startup syntax error can omit the affected rows while pytest still reports setup errors.
+        if expected_data_obj.get("tests") == []:
+            assert results_obj["tests"] == []
+        elif "tests" in expected_data_obj:
             outcome_dict: defaultdict[str, int] = defaultdict(int)
             test_results_obj = {test_result["test_id"]: test_result for test_result in results_obj["tests"]}
             for expected_test in expected_data_obj["tests"]:
