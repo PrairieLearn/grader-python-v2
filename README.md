@@ -102,7 +102,7 @@ inputs fail without running. See [Checking Many Inputs](quick_start.md#checking-
 
 ### Ungradable Submission Detection
 
-When student code has a `SyntaxError`, the grader marks the submission as **ungradable** (`"gradable": false` in results), which preserves the student's grading attempt. The feedback points to the original submission line or notebook cell when Python provides a location. Tests blocked by the syntax error are omitted from the test results.
+When student code has a `SyntaxError`, the grader marks the submission as **ungradable** (`"gradable": false` in results), which preserves the student's grading attempt. The feedback points to the original submission line or notebook cell when Python provides a location. Tests blocked by the syntax error are omitted from the test results. Syntax errors whose cause cannot be determined at the boundary between the submission and grading code are always ungradable.
 
 ```python
 # Opt out if you want syntax errors to score 0 instead:
@@ -161,7 +161,7 @@ When a submission is ungradable:
 {
     "gradable": false,
     "format_errors": ["SyntaxError: invalid syntax (line 3)"],
-    "message": "Your code could not be parsed. Please fix the syntax errors and resubmit.",
+    "message": "Python could not parse the program. Tests that need this code did not run.",
     "tests": []
 }
 ```

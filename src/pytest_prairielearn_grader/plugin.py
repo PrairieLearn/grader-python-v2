@@ -509,7 +509,11 @@ def _handle_sandbox_startup_errors(
         diagnostic = response.get("syntax_diagnostic")
         if diagnostic is not None and (grader_log := diagnostic.get("grader_log")):
             plugin: ResultCollectorPlugin = request.config.result_collector_plugin  # type: ignore[attr-defined]
-            if grader_log not in plugin.collection_errors:
+            if diagnostic.get("ambiguous"):
+                if diagnostic["summary"] not in plugin.format_errors:
+                    plugin.format_errors.append(diagnostic["summary"])
+                logger.warning("Could not attribute compilation failure: %s", grader_log)
+            elif grader_log not in plugin.collection_errors:
                 plugin.collection_errors.append(grader_log)
                 logger.warning("Grader compilation failed: %s", grader_log)
             raise SyntaxBlockedTest(diagnostic["summary"])
@@ -1317,9 +1321,7 @@ class ResultCollectorPlugin:
                     "Please contact course staff and have them check the logs for this submission."
                 )
             elif all_format_errors:
-                res_dict["message"] = (
-                    "Your code could not be parsed. Please fix the syntax errors and resubmit. Tests that need this code did not run."
-                )
+                res_dict["message"] = "Python could not parse the program. Tests that need this code did not run."
                 if self.syntax_error_details:
                     res_dict["message"] += "\n\n" + "\n\n".join(self.syntax_error_details.values())
 

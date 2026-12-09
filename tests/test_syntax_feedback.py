@@ -8,7 +8,7 @@ from pytest_prairielearn_grader._syntax_feedback import syntax_diagnostic
 pytest_plugins = ("pytester",)
 
 
-@pytest.mark.parametrize("source_kind", ["trailing", "setup", "notebook", "boundary", "scored", "workspace"])
+@pytest.mark.parametrize("source_kind", ["trailing", "setup", "notebook", "boundary", "ambiguous", "scored", "workspace"])
 def test_syntax_failure_feedback(pytester: pytest.Pytester, source_kind: str) -> None:
     test_dir = pytester.mkdir("test_submission")
     workspace_mode = source_kind == "workspace"
@@ -21,7 +21,7 @@ def test_syntax_failure_feedback(pytester: pytest.Pytester, source_kind: str) ->
         autograder_config = ConfigObject(
             student_code_pattern={pattern!r},
             notebook_cell_tag={"#grade" if source_kind == "notebook" else None!r},
-            syntax_errors_ungradable={source_kind not in {"trailing", "setup", "scored"}},
+            syntax_errors_ungradable={source_kind not in {"trailing", "setup", "ambiguous", "scored"}},
             workspace_mode={workspace_mode},
             workspace_exec_entry={"main.py" if workspace_mode else None!r},
         )
@@ -55,6 +55,10 @@ def test_syntax_failure_feedback(pytester: pytest.Pytester, source_kind: str) ->
     elif source_kind == "setup":
         (test_dir / "student_code.py").write_text("value = 1\n", encoding="utf-8")
         (test_dir / "setup_code.py").write_text("instructor_only =\n", encoding="utf-8")
+    elif source_kind == "ambiguous":
+        (test_dir / "leading_code.py").write_text("try:\n", encoding="utf-8")
+        (test_dir / "student_code.py").write_text("    value = 1\n", encoding="utf-8")
+        (test_dir / "trailing_code.py").write_text("excpet Exception:\n    instructor_only = 1\n", encoding="utf-8")
     else:
         (test_dir / "student_code.py").write_text("try:\n    pass\n", encoding="utf-8")
         (test_dir / "trailing_code.py").write_text("check = True\n", encoding="utf-8")
@@ -71,12 +75,20 @@ def test_syntax_failure_feedback(pytester: pytest.Pytester, source_kind: str) ->
         return
 
     assert results["gradable"] is False
+    assert "score" not in results
     assert [test["test_id"] for test in results["tests"]] == ["test_submission.py::test_independent"]
     if source_kind in {"trailing", "setup"}:
         assert "internal error" in results["message"]
         assert "instructor_only" not in json.dumps(results)
         line = 2 if source_kind == "trailing" else 1
         assert f"{source_kind}_code.py, line {line}" in run.stdout.str()
+    elif source_kind == "ambiguous":
+        (diagnostic,) = results["format_errors"]
+        assert "The grader could not determine which code caused it" in diagnostic
+        assert "Tests that need this code did not run" in results["message"]
+        assert "excpet" not in json.dumps(results)
+        assert "instructor_only" not in json.dumps(results)
+        assert "trailing_code.py, line 1" in run.stdout.str()
     elif source_kind == "notebook":
         assert 'File "submission.ipynb, cell 4", line 2\n    value =' in results["message"]
         assert "^" in results["message"]
@@ -88,17 +100,17 @@ def test_syntax_failure_feedback(pytester: pytest.Pytester, source_kind: str) ->
 
 
 @pytest.mark.parametrize(
-    ("prefix", "student", "footer", "expected_file"),
+    ("prefix", "student", "footer", "expected_file", "ambiguous"),
     [
-        ("# header", "value = 1 " + chr(92), "assert True", "student_code.py"),
-        ("# header", 'value = """left open', 'value = """footer"""', "student_code.py"),
-        ("# header", 'doc = """oops', "check = True", "student_code.py"),
-        ('doc = """oops', "value = 1", "", "leading_code.py"),
-        ("if True:", "value = 1", "", "leading_code.py"),
-        ("try:", "    value = 1", "excpet Exception:", "trailing_code.py"),
+        ("# header", "value = 1 " + chr(92), "assert True", "student_code.py", False),
+        ("# header", 'value = """left open', 'value = """footer"""', "student_code.py", False),
+        ("# header", 'doc = """oops', "check = True", "student_code.py", False),
+        ('doc = """oops', "value = 1", "", "leading_code.py", False),
+        ("if True:", "value = 1", "", "leading_code.py", True),
+        ("try:", "    value = 1", "excpet Exception:", "trailing_code.py", True),
     ],
 )
-def test_syntax_error_at_wrapper_boundary(prefix: str, student: str, footer: str, expected_file: str) -> None:
+def test_syntax_error_at_wrapper_boundary(prefix: str, student: str, footer: str, expected_file: str, ambiguous: bool) -> None:
     source = f"{prefix}\n\n{student}\n{footer}"
     ranges = [
         SourceRange(1, 1, "leading_code.py", grader_code=True),
@@ -109,6 +121,7 @@ def test_syntax_error_at_wrapper_boundary(prefix: str, student: str, footer: str
         compile(source, "student_code.py", "exec")
 
     result = syntax_diagnostic(exc_info.value, source, "student_code.py", ranges)
+    assert result.get("ambiguous", False) is ambiguous
     if expected_file == "student_code.py":
         assert "grader_log" not in result
         assert f"{expected_file}, line 1" in result["summary"]
