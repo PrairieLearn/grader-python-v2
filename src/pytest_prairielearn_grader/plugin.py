@@ -1244,8 +1244,8 @@ class ResultCollectorPlugin:
 
             # Check if this test failed due to a module initialization error
             # If so, clear the message since it will be shown in the top-level output
-            for (module_name, _file_path), _error_msg in self.module_init_errors.items():
-                if nodeid.startswith(module_name.split(".")[-1]):
+            for (module_name, _file_path), (_, ungradable_syntax) in self.module_init_errors.items():
+                if not ungradable_syntax and nodeid.startswith(module_name.split(".")[-1]):
                     # This test is from a module with an init error, clear the repetitive message
                     res_obj["message"] = ""
 
