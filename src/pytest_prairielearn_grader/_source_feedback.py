@@ -54,7 +54,8 @@ def _range_at_line(ranges: list[SourceRange], line: int) -> SourceRange | None:
 
 
 def _remap_frame(frame: traceback.FrameSummary, source_map: SourceMap) -> traceback.FrameSummary | None:
-    if frame.filename != source_map.filename or frame.lineno is None:
+    """Map a frame in the compiled source to the submission, or return None for code the grader added."""
+    if frame.lineno is None:
         return frame
 
     span = _range_at_line(source_map.ranges, frame.lineno)
@@ -62,7 +63,7 @@ def _remap_frame(frame: traceback.FrameSummary, source_map: SourceMap) -> traceb
         return None
 
     offset = span.start - 1
-    filename = frame.filename if offset == 0 and span.name == Path(frame.filename).name else span.name
+    filename = span.name
     if frame.end_lineno is not None and frame.end_lineno > span.end:
         # An expression can span two source ranges. Show only its first line in the submission.
         return traceback.FrameSummary(filename, frame.lineno - offset, frame.name, line=linecache.getline(frame.filename, frame.lineno))
@@ -76,15 +77,41 @@ def _remap_frame(frame: traceback.FrameSummary, source_map: SourceMap) -> traceb
     return frame
 
 
-def format_runtime_traceback(error: BaseException, source_map: SourceMap | None) -> str:
-    if source_map is None:
-        return "".join(traceback.format_exception(error, limit=-1))
+_GRADER_DIR = Path(__file__).resolve().parent
 
-    summary = traceback.TracebackException.from_exception(error, limit=-1)
+
+def _is_within(filename: str, directory: Path) -> bool:
+    # Helper modules and setup code are compiled with names like "helper.py" and "<setup>", not paths.
+    path = Path(filename)
+    return path.is_absolute() and path.resolve().is_relative_to(directory)
+
+
+def format_runtime_traceback(error: BaseException, source_map: SourceMap | None, student_dir: str | None = None) -> str:
+    """
+    Format a traceback with every frame from the student's code, so they can see which of their lines
+    led to the error. When a library or helper module raised it, the frame that raised it is shown
+    too, but not the frames inside the library that led there. Frames from the grader and from code
+    it adds around the submission are left out.
+    """
+    student_path = Path(student_dir).resolve() if student_dir is not None else None
+
+    def student_frames(stack: traceback.StackSummary) -> list[traceback.FrameSummary]:
+        frames = []
+        for index, frame in enumerate(stack):
+            if source_map is not None and frame.filename == source_map.filename:
+                if (mapped := _remap_frame(frame, source_map)) is not None:
+                    frames.append(mapped)
+            elif student_path is not None and _is_within(frame.filename, student_path):
+                frames.append(frame)
+            elif index == len(stack) - 1 and not _is_within(frame.filename, _GRADER_DIR):
+                frames.append(frame)
+        return frames
+
+    summary = traceback.TracebackException.from_exception(error)
     pending = [summary]
     while pending:
         current = pending.pop()
-        current.stack[:] = [mapped for frame in current.stack if (mapped := _remap_frame(frame, source_map)) is not None]
+        current.stack[:] = student_frames(current.stack)
         pending.extend(current.exceptions or [])
         if current.__cause__ is not None:
             pending.append(current.__cause__)

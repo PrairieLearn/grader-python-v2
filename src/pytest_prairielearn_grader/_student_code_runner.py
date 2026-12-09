@@ -130,7 +130,7 @@ def student_function_runner(
     timeout: float,
     args_tup: Any,
     kwargs_dict: Any,
-    workspace_mode: bool = False,
+    workspace_dir: str | None = None,
     source_map: SourceMap | None = None,
 ) -> StudentFunctionResponse:
     """Run a student function and return its StudentFunctionResponse."""
@@ -145,7 +145,7 @@ def student_function_runner(
     try:
 
         def student_function_temp() -> Any:
-            student_function = _look_up_function(func_name, student_code_vars, workspace_mode)
+            student_function = _look_up_function(func_name, student_code_vars, workspace_dir is not None)
             return student_function(*args_tup, **kwargs_dict)
 
         with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
@@ -160,7 +160,7 @@ def student_function_runner(
         function_not_found = True
     except Exception as e:
         execution_error = e
-        exception_traceback = format_runtime_traceback(e, source_map)
+        exception_traceback = format_runtime_traceback(e, source_map, workspace_dir)
 
     function_response: StudentFunctionResponse = {
         "status": (
@@ -569,12 +569,8 @@ def _run_sandbox(
             execution_error = TimeoutError(main_timeout_message)
         except Exception as e:
             execution_error = e
-            # TODO this traceback only shows the last line with the exception.
-            # Would be better if we could give the full traceback within the student code
-            # for example, if the student code calls a function that raises an exception,
-            # we should show the full self-contained traceback including the function call.
             if compilation_error is None:
-                exception_traceback = format_runtime_traceback(e, source_map)
+                exception_traceback = format_runtime_traceback(e, source_map, workspace_dir)
 
     # Determine the status based on the type of error
     if execution_error is None:
@@ -722,7 +718,7 @@ def _serve(conn: Connection, worker_username: str | None, data_files_dir: str | 
 
     student_code_vars: None | dict = None
     local_vars: None | dict = None
-    workspace_mode: bool = False
+    workspace_dir: str | None = None
     source_map: SourceMap | None = None
 
     try:
@@ -735,11 +731,11 @@ def _serve(conn: Connection, worker_username: str | None, data_files_dir: str | 
             msg_type = json_message.get("message_type")
             if msg_type == MessageType.START_WORKSPACE:
                 ws_json_message: WorkspaceStartRequest = json_message
-                workspace_mode = True
+                workspace_dir = ws_json_message["workspace_dir"]
                 source_map = None
 
                 local_vars, student_code_vars, start_response = workspace_runner(
-                    workspace_dir=ws_json_message["workspace_dir"],
+                    workspace_dir=workspace_dir,
                     exec_entry=ws_json_message["exec_entry"],
                     setup_code=ws_json_message["setup_code"],
                     timeout=ws_json_message["initialization_timeout"],
@@ -806,7 +802,7 @@ def _serve(conn: Connection, worker_username: str | None, data_files_dir: str | 
                 var_to_query = query_json_message["var"]
 
                 try:
-                    if workspace_mode and "." in var_to_query:
+                    if workspace_dir is not None and "." in var_to_query:
                         value = _resolve_dotted_name(var_to_query, student_code_vars)
                     elif var_to_query in student_code_vars:
                         value = student_code_vars[var_to_query]
@@ -839,7 +835,7 @@ def _serve(conn: Connection, worker_username: str | None, data_files_dir: str | 
                 query_timeout = query_function_json_message["query_timeout"]
 
                 function_response = student_function_runner(
-                    student_code_vars, func_name, query_timeout, args, kwargs, workspace_mode=workspace_mode, source_map=source_map
+                    student_code_vars, func_name, query_timeout, args, kwargs, workspace_dir=workspace_dir, source_map=source_map
                 )
 
                 conn.send(function_response)
