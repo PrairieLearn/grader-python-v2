@@ -16,6 +16,7 @@ from typing import Any
 from typing import NamedTuple
 
 from ._student_code_runner import _serve
+from ._syntax_feedback import SourceRange
 from .json_utils import from_json
 from .utils import FunctionStatusCode
 from .utils import MessageType
@@ -72,7 +73,7 @@ class SandboxStopped(RuntimeError):
         self.timed_out_call = timed_out_call
 
 
-def _extract_notebook_code(notebook_path: Path, cell_tag: str | None = None) -> str:
+def _notebook_code_cells(notebook_path: Path, cell_tag: str | None = None) -> list[tuple[int, str]]:
     """Extract Python source code from a Jupyter notebook (.ipynb) file.
 
     Args:
@@ -82,8 +83,7 @@ def _extract_notebook_code(notebook_path: Path, cell_tag: str | None = None) -> 
             are included.
 
     Returns:
-        A single Python source string containing all selected cell contents
-        joined by double newlines.
+        The selected code cells with their one-based positions in the notebook.
 
     Raises:
         ImportError: If ``nbformat`` is not installed.
@@ -98,8 +98,8 @@ def _extract_notebook_code(notebook_path: Path, cell_tag: str | None = None) -> 
     with notebook_path.open(encoding="utf-8-sig") as f:
         nb = nbformat.read(f, as_version=4)
 
-    code_parts: list[str] = []
-    for cell in nb.cells:
+    code_parts: list[tuple[int, str]] = []
+    for cell_number, cell in enumerate(nb.cells, start=1):
         if cell.cell_type != "code":
             continue
         source: str = cell.source
@@ -107,9 +107,9 @@ def _extract_notebook_code(notebook_path: Path, cell_tag: str | None = None) -> 
             lines = source.strip().splitlines()
             if not lines or not lines[0].strip().startswith(cell_tag):
                 continue
-        code_parts.append(source)
+        code_parts.append((cell_number, source))
 
-    return "\n\n".join(code_parts)
+    return code_parts
 
 
 def _make_data_files_dir(data_files: dict[str, Path]) -> Path:
@@ -502,18 +502,35 @@ class StudentFixture(_SandboxBase):
             logger.debug("Starting student code server without dropping privileges.")
 
         def build_start_message() -> ProcessStartRequest:
-            student_code = ""
+            source_parts: list[str] = []
+            source_ranges: list[SourceRange] = []
+            next_line = 1
+
+            def append_source(text: str, separator: str, name: str, *, grader_code: bool = False) -> None:
+                nonlocal next_line
+                normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+                newlines = normalized.count("\n")
+                if normalized:
+                    last_line = next_line + newlines - normalized.endswith("\n")
+                    source_ranges.append(SourceRange(next_line, last_line, name, grader_code))
+                source_parts.extend((text, separator))
+                next_line += newlines + separator.count("\n")
+
             if self.leading_file.is_file():
-                student_code += self.leading_file.read_text(encoding="utf-8")
-                student_code += os.linesep
+                append_source(self.leading_file.read_text(encoding="utf-8"), os.linesep, self.leading_file.name, grader_code=True)
             if self.student_code_file.is_file():
+                filename = self.student_code_file.name
                 if self.student_code_file.suffix.lower() == ".ipynb":
-                    student_code += _extract_notebook_code(self.student_code_file, self.notebook_cell_tag)
+                    cells = _notebook_code_cells(self.student_code_file, self.notebook_cell_tag)
+                    for index, (cell_number, code) in enumerate(cells):
+                        separator = "\n\n" if index < len(cells) - 1 else ""
+                        append_source(code, separator, f"{filename}, cell {cell_number}")
                 else:
-                    student_code += self.student_code_file.read_text(encoding="utf-8")
+                    append_source(self.student_code_file.read_text(encoding="utf-8"), "", filename)
             if self.trailing_file.is_file():
-                student_code += os.linesep
-                student_code += self.trailing_file.read_text(encoding="utf-8")
+                source_parts.append(os.linesep)
+                next_line += 1
+                append_source(self.trailing_file.read_text(encoding="utf-8"), "", self.trailing_file.name, grader_code=True)
 
             setup_code = None
             if self.setup_code_file.is_file():
@@ -522,7 +539,8 @@ class StudentFixture(_SandboxBase):
             # TODO make this a shared type
             return ProcessStartRequest(
                 message_type=MessageType.START,
-                student_code=student_code,
+                student_code="".join(source_parts),
+                source_ranges=source_ranges,
                 student_file_name=str(self.student_code_file),
                 setup_code=setup_code,
                 initialization_timeout=initialization_timeout,
@@ -566,7 +584,7 @@ class StudentFixture(_SandboxBase):
         if not self.student_code_file.is_file():
             raise FileNotFoundError(f"No student submission found at {self.student_code_file}")
         if self.student_code_file.suffix.lower() == ".ipynb":
-            return _extract_notebook_code(self.student_code_file, self.notebook_cell_tag)
+            return "\n\n".join(code for _, code in _notebook_code_cells(self.student_code_file, self.notebook_cell_tag))
         return self.student_code_file.read_text(encoding="utf-8")
 
     # TODO add functions that let instructors use the student fixture

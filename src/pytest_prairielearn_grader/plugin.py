@@ -506,12 +506,26 @@ def _handle_sandbox_startup_errors(
         logger.debug(f"Grading output level set to: {output_level}")
         exception_name = response.get("execution_error", "Unknown error")
 
-        if exception_name == "SyntaxError" and _record_syntax_error_as_ungradable(request, response):
-            raise SyntaxBlockedTest(response.get("execution_message") or exception_name)
+        diagnostic = response.get("syntax_diagnostic")
+        if diagnostic is not None and (grader_log := diagnostic.get("grader_log")):
+            plugin: ResultCollectorPlugin = request.config.result_collector_plugin  # type: ignore[attr-defined]
+            if diagnostic.get("ambiguous"):
+                if diagnostic["summary"] not in plugin.format_errors:
+                    plugin.format_errors.append(diagnostic["summary"])
+                logger.warning("Could not attribute compilation failure: %s", grader_log)
+            elif grader_log not in plugin.collection_errors:
+                plugin.collection_errors.append(grader_log)
+                logger.warning("Grader compilation failed: %s", grader_log)
+            raise SyntaxBlockedTest(diagnostic["summary"])
 
         exception_message = response.get("execution_message", "") or ""
+        if diagnostic is not None or exception_name == "SyntaxError":
+            if _record_syntax_error_as_ungradable(request, response):
+                raise SyntaxBlockedTest(exception_message or str(exception_name))
+
         if output_level == GradingOutputLevel.Friendly:
-            raise SandboxStartupFailed(exception_message or str(exception_name))
+            detail = diagnostic["detail"] if diagnostic is not None else ""
+            raise SandboxStartupFailed(detail or exception_message or str(exception_name))
 
         fail_message = f"Student code execution failed with an exception: {exception_name}"
 
@@ -563,8 +577,14 @@ def _record_syntax_error_as_ungradable(
         return False
 
     plugin: ResultCollectorPlugin = request.config.result_collector_plugin  # type: ignore[attr-defined]
-    exception_message = response.get("execution_message", "") or "Unknown syntax error"
-    error_msg = f"SyntaxError: {exception_message}"
+    diagnostic = response.get("syntax_diagnostic")
+    if diagnostic is not None:
+        error_msg = diagnostic["summary"]
+        if diagnostic["detail"] and diagnostic["detail"] != error_msg:
+            plugin.syntax_error_details[error_msg] = diagnostic["detail"]
+    else:
+        exception_message = response.get("execution_message", "") or "Unknown syntax error"
+        error_msg = f"SyntaxError: {exception_message}"
     if error_msg not in plugin.format_errors:
         plugin.format_errors.append(error_msg)
         logger.info(f"Recorded format error (submission will be marked ungradable): {error_msg}")
@@ -1018,6 +1038,7 @@ class ResultCollectorPlugin:
     grading_data: dict[str, Any]
     module_sandbox_cache: dict[tuple[str, str], StudentFixture]
     module_init_errors: dict[tuple[str, str], tuple[str, bool]]
+    syntax_error_details: dict[str, str]
     format_errors: list[str]  # Stores format errors (e.g., SyntaxError) that make a submission ungradable
     collection_errors: list[str]  # Stores test collection errors (grader-side failures)
 
@@ -1029,6 +1050,7 @@ class ResultCollectorPlugin:
         self.grading_data = {}
         self.module_sandbox_cache = {}
         self.module_init_errors = {}
+        self.syntax_error_details = {}
         self.format_errors = []
         self.collection_errors = []
 
@@ -1300,6 +1322,8 @@ class ResultCollectorPlugin:
                 )
             elif all_format_errors:
                 res_dict["message"] = "Python could not parse the program. Tests that need this code did not run."
+                if self.syntax_error_details:
+                    res_dict["message"] += "\n\n" + "\n\n".join(self.syntax_error_details.values())
 
         res_dict["tests"] = final_results
 

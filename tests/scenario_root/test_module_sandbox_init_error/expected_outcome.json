@@ -2,9 +2,9 @@
   "expected_data_object": {
     "gradable": false,
     "format_errors": [
-      "SyntaxError"
+      "student_code.py, line 5"
     ],
-    "message": "Python could not parse the program. Tests that need this code did not run.",
+    "message": "File \"student_code.py\", line 5\n    def broken_function(",
     "tests": []
   }
 }

@@ -19,6 +19,10 @@ from copy import deepcopy
 from multiprocessing.connection import Connection
 from typing import Any
 
+from pytest_prairielearn_grader._syntax_feedback import SourceRange
+from pytest_prairielearn_grader._syntax_feedback import SyntaxDiagnostic
+from pytest_prairielearn_grader._syntax_feedback import grader_syntax_diagnostic
+from pytest_prairielearn_grader._syntax_feedback import syntax_diagnostic
 from pytest_prairielearn_grader.json_utils import from_server_json
 
 # TODO make it so that other files in this package cannot import from this one
@@ -466,6 +470,7 @@ def _run_sandbox(
     workspace_dir: str | None,
     load_main: Callable[[], tuple[str, str]] | None,
     main_timeout_message: str,
+    source_ranges: list[SourceRange] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], ProcessStartResponse]:
     """
     Shared implementation behind student_code_runner and workspace_runner.
@@ -482,6 +487,7 @@ def _run_sandbox(
     stderr_capture = io.StringIO()
     execution_error: Exception | None = None
     exception_traceback = None
+    compilation_error: SyntaxDiagnostic | None = None
     local_vars = deepcopy(starting_vars) if starting_vars else {}
     local_vars["__from_server_json"] = from_server_json  # Add the deserialization function to the local variables for setup code to use
 
@@ -513,7 +519,11 @@ def _run_sandbox(
         # First, execute the setup code if provided
         if setup_code:
             # Compile the setup code
-            code_setup = compile(setup_code, "<setup>", "exec")
+            try:
+                code_setup = compile(setup_code, "<setup>", "exec")
+            except SyntaxError as exc:
+                compilation_error = grader_syntax_diagnostic(exc, "setup_code.py", exc.lineno)
+                raise
             with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
                 executor.submit(exec, code_setup, student_code_vars, local_vars).result(timeout=timeout)
 
@@ -544,7 +554,11 @@ def _run_sandbox(
         try:
             # Compile and run the main code (student submission or workspace entry point).
             main_source, main_file_name = load_main()
-            main_code = compile(main_source, main_file_name, "exec")
+            try:
+                main_code = compile(main_source, main_file_name, "exec")
+            except SyntaxError as exc:
+                compilation_error = syntax_diagnostic(exc, main_source, main_file_name, source_ranges)
+                raise
             with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
                 executor.submit(exec, main_code, student_code_vars, student_code_vars).result(timeout=timeout)
 
@@ -556,7 +570,8 @@ def _run_sandbox(
             # Would be better if we could give the full traceback within the student code
             # for example, if the student code calls a function that raises an exception,
             # we should show the full self-contained traceback including the function call.
-            exception_traceback = traceback.format_exc(limit=-1)
+            if compilation_error is None:
+                exception_traceback = traceback.format_exc(limit=-1)
 
     # Determine the status based on the type of error
     if execution_error is None:
@@ -575,6 +590,11 @@ def _run_sandbox(
         "execution_traceback": str(exception_traceback),
     }
 
+    if compilation_error is not None:
+        result_dict["syntax_diagnostic"] = compilation_error
+        result_dict["execution_message"] = compilation_error["summary"]
+        result_dict["execution_traceback"] = compilation_error["detail"]
+
     return local_vars, student_code_vars, result_dict
 
 
@@ -582,6 +602,7 @@ def student_code_runner(
     setup_code: str | None,
     student_code: str,
     student_file_name: str,
+    source_ranges: list[SourceRange],
     timeout: float,
     import_whitelist: list[str] | None,
     import_blacklist: list[str] | None,
@@ -602,6 +623,7 @@ def student_code_runner(
         workspace_dir=None,
         load_main=lambda: (student_code, student_file_name),
         main_timeout_message="Student code execution timed out",
+        source_ranges=source_ranges,
     )
 
 
@@ -747,6 +769,7 @@ def _serve(conn: Connection, worker_username: str | None, data_files_dir: str | 
                     setup_code=setup_code,
                     student_code=student_code,
                     student_file_name=student_file_name,
+                    source_ranges=start_json_message["source_ranges"],
                     timeout=initialization_timeout,
                     import_whitelist=import_whitelist,
                     import_blacklist=import_blacklist,
