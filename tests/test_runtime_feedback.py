@@ -89,7 +89,9 @@ def test_runtime_traceback_shows_student_line_when_library_raises(pytester: pyte
     pytester.runpytest(test_file)
     results = json.loads((pytester.path / "autograder_results.json").read_text(encoding="utf-8"))
     (test,) = results["tests"]
-    assert f'{filename}", line 5, in parse\n    return json.loads(text)' in test["message"]
+    # Workspace frames keep the file's full path.
+    location = f'{filename}", line 5' if workspace else f'File "{filename}", line 5'
+    assert f"{location}, in parse\n    return json.loads(text)" in test["message"]
     assert 'decoder.py", line' in test["message"]
     assert "JSONDecodeError" in test["message"]
     assert "_student_code_runner.py" not in test["message"]

@@ -63,7 +63,7 @@ def _remap_frame(frame: traceback.FrameSummary, source_map: SourceMap) -> traceb
         return None
 
     offset = span.start - 1
-    filename = frame.filename if offset == 0 and span.name == Path(frame.filename).name else span.name
+    filename = span.name
     if frame.end_lineno is not None and frame.end_lineno > span.end:
         # An expression can span two source ranges. Show only its first line in the submission.
         return traceback.FrameSummary(filename, frame.lineno - offset, frame.name, line=linecache.getline(frame.filename, frame.lineno))
