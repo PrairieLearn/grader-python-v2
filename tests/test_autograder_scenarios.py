@@ -208,8 +208,8 @@ def test_autograder_scenario_with_pytester(pytester: pytest.Pytester, scenario_d
 
 @pytest.mark.parametrize("syntax_errors_ungradable", [True, False])
 def test_syntax_error_test_results(pytester: pytest.Pytester, syntax_errors_ungradable: bool) -> None:
-    pytester.makepyfile(
-        test_feedback=f"""
+    test_file = pytester.makepyfile(
+        test_mixed_syntax_submission=f"""
         from pytest_prairielearn_grader import ConfigObject
 
         autograder_config = ConfigObject(syntax_errors_ungradable={syntax_errors_ungradable})
@@ -221,9 +221,9 @@ def test_syntax_error_test_results(pytester: pytest.Pytester, syntax_errors_ungr
             assert sandbox.query("value") == 1
     """
     )
-    pytester.mkdir("test_feedback").joinpath("student_code.py").write_text("value =\n")
+    pytester.mkdir(test_file.stem).joinpath("student_code.py").write_text("value =\n")
 
-    result = pytester.runpytest("test_feedback.py")
+    result = pytester.runpytest(test_file)
     result.assert_outcomes(passed=1, errors=1)
     results = json.loads((pytester.path / "autograder_results.json").read_text())
     assert results["gradable"] is not syntax_errors_ungradable
