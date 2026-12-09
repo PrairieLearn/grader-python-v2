@@ -1163,6 +1163,7 @@ class ResultCollectorPlugin:
 
         # Collect all student feedback and generate the final report.
         final_results = []
+        has_syntax_blocked_test = False
 
         for item in session.items:
             nodeid = item.nodeid
@@ -1177,6 +1178,7 @@ class ResultCollectorPlugin:
             report = test_result.report
             call = test_result.call
             if call.excinfo is not None and isinstance(call.excinfo.value, SyntaxBlockedTest):
+                has_syntax_blocked_test = True
                 continue
             outcome = report.outcome
 
@@ -1301,14 +1303,15 @@ class ResultCollectorPlugin:
             elif all_format_errors:
                 res_dict["message"] = "Python could not parse the program. Tests that need this code did not run."
 
-        res_dict["tests"] = final_results
+        # Keep the tests that ran available in the staff log.
+        res_dict["tests"] = [] if has_syntax_blocked_test else final_results
 
         # Add top-level output message if there were any module initialization errors
         error_messages = [message for message, ungradable_syntax in self.module_init_errors.values() if not ungradable_syntax]
         if error_messages:
             res_dict["output"] = "Module initialization errors:\n" + "\n".join(error_messages)
 
-        print_autograder_summary(session, final_results)
+        print_autograder_summary(session, final_results, is_gradable=is_gradable)
 
         # Example: Save to a JSON file
         # TODO make this configurable via command line options
@@ -1330,7 +1333,7 @@ class ResultCollectorPlugin:
         # }
 
 
-def print_autograder_summary(session: pytest.Session, test_results: list[dict[str, Any]]) -> None:
+def print_autograder_summary(session: pytest.Session, test_results: list[dict[str, Any]], *, is_gradable: bool) -> None:
     """
     Print a summary of the autograder results in a formatted table.
     This function is called at the end of the test session to display
@@ -1348,32 +1351,35 @@ def print_autograder_summary(session: pytest.Session, test_results: list[dict[st
     reporter: _pytest.terminal.TerminalReporter = cast(_pytest.terminal.TerminalReporter, reporter_plugin)
     writer = reporter._tw  # Access the internal TerminalWriter instance
 
+    if not is_gradable:
+        writer.line("Submission is ungradable. No grade was calculated.", bold=True)
+
     if not test_results:
         writer.line("No tests were run or no results collected.")
         return
 
     # Create a PrettyTable instance
     table = PrettyTable()
-    table_headers = ["Test Name", "Score", "Feedback"]
+    result_header = "Score" if is_gradable else "Outcome"
+    result_key = "points" if is_gradable else "outcome"
+    table_headers = ["Test Name", result_header, "Feedback"]
     table.field_names = table_headers
 
     # Set alignment for columns
     table.align["Test Name"] = "l"
-    table.align["Score"] = "c"
+    table.align[result_header] = "c"
     table.align["Feedback"] = "l"
 
     # Add data rows
     for result in test_results:
-        table.add_row([result["test_id"], result["points"], result["message"]])
+        table.add_row([result["test_id"], result[result_key], result["message"]])
 
     # TODO this is incorrect as the fractions were changed in the display shown to PL.
     # Can fix this later since most people will just see the output shown in PL.
 
-    # Calculate total score
-    total_score, max_score = _calculate_summary_scores(test_results)
-
-    # Add total score row
-    table.add_row(["Total Score", f"{total_score}/{max_score}", ""])
+    if is_gradable:
+        total_score, max_score = _calculate_summary_scores(test_results)
+        table.add_row(["Total Score", f"{total_score}/{max_score}", ""])
 
     # Set table style (optional, but 'grid' is similar to previous tabulate output)
     # You can experiment with other styles like:
@@ -1428,7 +1434,8 @@ def print_autograder_summary(session: pytest.Session, test_results: list[dict[st
     for line in table_string.splitlines():
         writer.line(line)
 
-    writer.write(f"{os.linesep}Final Grade: {total_score}/{max_score}{os.linesep}", bold=True)
+    if is_gradable:
+        writer.write(f"{os.linesep}Final Grade: {total_score}/{max_score}{os.linesep}", bold=True)
 
 
 def _calculate_summary_scores(test_results: list[dict[str, Any]]) -> tuple[float, float]:
