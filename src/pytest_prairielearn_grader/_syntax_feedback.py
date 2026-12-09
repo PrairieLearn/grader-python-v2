@@ -27,8 +27,8 @@ def grader_syntax_diagnostic(error: SyntaxError, filename: str, line: int | None
     summary = "Python reported a syntax error in the grading code."
     if ambiguous:
         summary = (
-            "Python reported a syntax error where your submission meets the grading code. "
-            "The grader could not determine which code caused it. Contact course staff if the cause is unclear."
+            "Python found a syntax error while loading your submission. "
+            "If you can't find the error in your code, contact course staff so they can check the grading code."
         )
     return {
         "summary": summary,

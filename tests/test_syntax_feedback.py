@@ -84,7 +84,7 @@ def test_syntax_failure_feedback(pytester: pytest.Pytester, source_kind: str) ->
         assert f"{source_kind}_code.py, line {line}" in run.stdout.str()
     elif source_kind == "ambiguous":
         (diagnostic,) = results["format_errors"]
-        assert "The grader could not determine which code caused it" in diagnostic
+        assert "contact course staff so they can check the grading code" in diagnostic
         assert "Tests that need this code did not run" in results["message"]
         assert "excpet" not in json.dumps(results)
         assert "instructor_only" not in json.dumps(results)
