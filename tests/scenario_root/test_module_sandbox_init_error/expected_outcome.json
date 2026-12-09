@@ -1,7 +1,10 @@
 {
   "expected_data_object": {
     "gradable": false,
-    "format_errors": ["SyntaxError"],
-    "message": "Your code could not be parsed"
+    "format_errors": [
+      "SyntaxError"
+    ],
+    "message": "Python could not parse the program. Tests that need this code did not run.",
+    "tests": []
   }
 }

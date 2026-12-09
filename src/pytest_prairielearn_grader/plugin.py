@@ -80,6 +80,10 @@ class SandboxStartupFailed(Failed):
         super().__init__(msg, pytrace)
 
 
+class SyntaxBlockedTest(SandboxStartupFailed):
+    """A startup failure already explained in the submission-level feedback."""
+
+
 class TestResult(NamedTuple):
     """Container for test execution results."""
 
@@ -502,12 +506,10 @@ def _handle_sandbox_startup_errors(
         logger.debug(f"Grading output level set to: {output_level}")
         exception_name = response.get("execution_error", "Unknown error")
 
-        # Check if this is a SyntaxError and if we should mark as ungradable
-        if exception_name == "SyntaxError":
-            _record_syntax_error_as_ungradable(request, response)
+        if exception_name == "SyntaxError" and _record_syntax_error_as_ungradable(request, response):
+            raise SyntaxBlockedTest(response.get("execution_message") or exception_name)
 
         exception_message = response.get("execution_message", "") or ""
-
         if output_level == GradingOutputLevel.Friendly:
             raise SandboxStartupFailed(exception_message or str(exception_name))
 
@@ -542,7 +544,7 @@ def _handle_sandbox_startup_errors(
 def _record_syntax_error_as_ungradable(
     request: pytest.FixtureRequest,
     response: ProcessStartResponse,
-) -> None:
+) -> bool:
     """
     Record a SyntaxError as a format error if `syntax_errors_ungradable` is enabled.
     This makes the submission ungradable so the student doesn't lose an attempt.
@@ -558,17 +560,15 @@ def _record_syntax_error_as_ungradable(
         syntax_errors_ungradable = bool(test_module.syntax_errors_ungradable)
 
     if not syntax_errors_ungradable:
-        return
+        return False
 
-    # Build a student-readable format error message
+    plugin: ResultCollectorPlugin = request.config.result_collector_plugin  # type: ignore[attr-defined]
     exception_message = response.get("execution_message", "") or "Unknown syntax error"
     error_msg = f"SyntaxError: {exception_message}"
-
-    # Access the plugin to record the format error
-    plugin: ResultCollectorPlugin = request.config.result_collector_plugin  # type: ignore[attr-defined]
     if error_msg not in plugin.format_errors:
         plugin.format_errors.append(error_msg)
         logger.info(f"Recorded format error (submission will be marked ungradable): {error_msg}")
+    return True
 
 
 def _start_and_yield_sandbox(
@@ -859,8 +859,10 @@ def module_sandbox(request: pytest.FixtureRequest, data_json: dict[str, Any] | N
         # Check if we already recorded an initialization error for this module/file
         if cache_key in plugin.module_init_errors:
             logger.debug(f"Found cached initialization error for {cache_key}")
-            # Re-raise the stored error for this test
-            pytest.fail(plugin.module_init_errors[cache_key], pytrace=False)
+            error_message, ungradable_syntax = plugin.module_init_errors[cache_key]
+            if ungradable_syntax:
+                raise SyntaxBlockedTest(error_message)
+            pytest.fail(error_message, pytrace=False)
 
         # Create new sandbox and cache it
         fixture, initialization_timeout = _initialize_sandbox_fixture(request, data_json, student_files)
@@ -877,7 +879,7 @@ def module_sandbox(request: pytest.FixtureRequest, data_json: dict[str, Any] | N
             # Note: We catch BaseException because pytest.fail() raises Failed which inherits from BaseException, not Exception
             error_message = f"Module sandbox initialization failed for {student_code_file.name}: {e!s}"
             logger.debug(f"Storing initialization error for {cache_key}: {error_message}")
-            plugin.module_init_errors[cache_key] = error_message
+            plugin.module_init_errors[cache_key] = (error_message, isinstance(e, SyntaxBlockedTest))
             fixture._cleanup()
             # Re-raise for this test
             raise
@@ -1015,7 +1017,7 @@ class ResultCollectorPlugin:
     student_feedback_data: dict[str, FeedbackFixture]
     grading_data: dict[str, Any]
     module_sandbox_cache: dict[tuple[str, str], StudentFixture]
-    module_init_errors: dict[tuple[str, str], str]  # Stores initialization errors by (module_name, file_path)
+    module_init_errors: dict[tuple[str, str], tuple[str, bool]]
     format_errors: list[str]  # Stores format errors (e.g., SyntaxError) that make a submission ungradable
     collection_errors: list[str]  # Stores test collection errors (grader-side failures)
 
@@ -1161,6 +1163,7 @@ class ResultCollectorPlugin:
 
         # Collect all student feedback and generate the final report.
         final_results = []
+        has_syntax_blocked_test = False
 
         for item in session.items:
             nodeid = item.nodeid
@@ -1174,6 +1177,9 @@ class ResultCollectorPlugin:
             test_result = self.collected_results[nodeid]
             report = test_result.report
             call = test_result.call
+            if call.excinfo is not None and isinstance(call.excinfo.value, SyntaxBlockedTest):
+                has_syntax_blocked_test = True
+                continue
             outcome = report.outcome
 
             if nodeid in self.student_feedback_data:
@@ -1216,8 +1222,8 @@ class ResultCollectorPlugin:
 
             # Check if this test failed due to a module initialization error
             # If so, clear the message since it will be shown in the top-level output
-            for (module_name, _file_path), _error_msg in self.module_init_errors.items():
-                if nodeid.startswith(module_name.split(".")[-1]):
+            for (module_name, _file_path), (_, ungradable_syntax) in self.module_init_errors.items():
+                if not ungradable_syntax and nodeid.startswith(module_name.split(".")[-1]):
                     # This test is from a module with an init error, clear the repetitive message
                     res_obj["message"] = ""
 
@@ -1295,18 +1301,17 @@ class ResultCollectorPlugin:
                     "Please contact course staff and have them check the logs for this submission."
                 )
             elif all_format_errors:
-                res_dict["message"] = "Your code could not be parsed. Please fix the syntax errors and resubmit."
+                res_dict["message"] = "Python could not parse the program. Tests that need this code did not run."
 
-        res_dict["tests"] = final_results
+        # Keep the tests that ran available in the staff log.
+        res_dict["tests"] = [] if has_syntax_blocked_test else final_results
 
         # Add top-level output message if there were any module initialization errors
-        if self.module_init_errors:
-            error_messages = []
-            for (_module_name, _file_path), error_msg in self.module_init_errors.items():
-                error_messages.append(error_msg)
+        error_messages = [message for message, ungradable_syntax in self.module_init_errors.values() if not ungradable_syntax]
+        if error_messages:
             res_dict["output"] = "Module initialization errors:\n" + "\n".join(error_messages)
 
-        print_autograder_summary(session, final_results)
+        print_autograder_summary(session, final_results, is_gradable=is_gradable)
 
         # Example: Save to a JSON file
         # TODO make this configurable via command line options
@@ -1328,7 +1333,7 @@ class ResultCollectorPlugin:
         # }
 
 
-def print_autograder_summary(session: pytest.Session, test_results: list[dict[str, Any]]) -> None:
+def print_autograder_summary(session: pytest.Session, test_results: list[dict[str, Any]], *, is_gradable: bool) -> None:
     """
     Print a summary of the autograder results in a formatted table.
     This function is called at the end of the test session to display
@@ -1346,32 +1351,35 @@ def print_autograder_summary(session: pytest.Session, test_results: list[dict[st
     reporter: _pytest.terminal.TerminalReporter = cast(_pytest.terminal.TerminalReporter, reporter_plugin)
     writer = reporter._tw  # Access the internal TerminalWriter instance
 
+    if not is_gradable:
+        writer.line("Submission is ungradable. No grade was calculated.", bold=True)
+
     if not test_results:
         writer.line("No tests were run or no results collected.")
         return
 
     # Create a PrettyTable instance
     table = PrettyTable()
-    table_headers = ["Test Name", "Score", "Feedback"]
+    result_header = "Score" if is_gradable else "Outcome"
+    result_key = "points" if is_gradable else "outcome"
+    table_headers = ["Test Name", result_header, "Feedback"]
     table.field_names = table_headers
 
     # Set alignment for columns
     table.align["Test Name"] = "l"
-    table.align["Score"] = "c"
+    table.align[result_header] = "c"
     table.align["Feedback"] = "l"
 
     # Add data rows
     for result in test_results:
-        table.add_row([result["test_id"], result["points"], result["message"]])
+        table.add_row([result["test_id"], result[result_key], result["message"]])
 
     # TODO this is incorrect as the fractions were changed in the display shown to PL.
     # Can fix this later since most people will just see the output shown in PL.
 
-    # Calculate total score
-    total_score, max_score = _calculate_summary_scores(test_results)
-
-    # Add total score row
-    table.add_row(["Total Score", f"{total_score}/{max_score}", ""])
+    if is_gradable:
+        total_score, max_score = _calculate_summary_scores(test_results)
+        table.add_row(["Total Score", f"{total_score}/{max_score}", ""])
 
     # Set table style (optional, but 'grid' is similar to previous tabulate output)
     # You can experiment with other styles like:
@@ -1426,7 +1434,8 @@ def print_autograder_summary(session: pytest.Session, test_results: list[dict[st
     for line in table_string.splitlines():
         writer.line(line)
 
-    writer.write(f"{os.linesep}Final Grade: {total_score}/{max_score}{os.linesep}", bold=True)
+    if is_gradable:
+        writer.write(f"{os.linesep}Final Grade: {total_score}/{max_score}{os.linesep}", bold=True)
 
 
 def _calculate_summary_scores(test_results: list[dict[str, Any]]) -> tuple[float, float]:

@@ -132,8 +132,10 @@ def test_autograder_scenario_with_pytester(pytester: pytest.Pytester, scenario_d
                 f"Message mismatch: expected '{expected_data_obj['message']}' in '{results_obj['message']}'"
             )
 
-        # For ungradable submissions, we only check pytest outcomes if specified
-        if "tests" in expected_data_obj:
+        # Syntax-blocked submissions can omit test results while pytest still reports setup errors.
+        if expected_data_obj.get("tests") == []:
+            assert results_obj["tests"] == []
+        elif "tests" in expected_data_obj:
             outcome_dict: defaultdict[str, int] = defaultdict(int)
             test_results_obj = {test_result["test_id"]: test_result for test_result in results_obj["tests"]}
             for expected_test in expected_data_obj["tests"]:
@@ -202,3 +204,43 @@ def test_autograder_scenario_with_pytester(pytester: pytest.Pytester, scenario_d
 
     # You can also inspect stdout and stderr if your plugin prints output
     # result.stdout.fnmatch_lines(
+
+
+@pytest.mark.parametrize("syntax_errors_ungradable", [True, False])
+def test_syntax_error_test_results(pytester: pytest.Pytester, syntax_errors_ungradable: bool) -> None:
+    test_file = pytester.makepyfile(
+        test_mixed_syntax_submission=f"""
+        from pytest_prairielearn_grader import ConfigObject
+
+        autograder_config = ConfigObject(syntax_errors_ungradable={syntax_errors_ungradable})
+
+        def test_independent():
+            pass
+
+        def test_student_code(sandbox):
+            assert sandbox.query("value") == 1
+    """
+    )
+    pytester.mkdir(test_file.stem).joinpath("student_code.py").write_text("value =\n")
+
+    result = pytester.runpytest(test_file)
+    result.assert_outcomes(passed=1, errors=1)
+    results = json.loads((pytester.path / "autograder_results.json").read_text())
+    assert results["gradable"] is not syntax_errors_ungradable
+    if not syntax_errors_ungradable:
+        assert results["score"] == 0.5
+        assert [(test["points"], test["max_points"]) for test in results["tests"]] == [(1, 1), (0, 1)]
+        result.stdout.fnmatch_lines(["Final Grade: 1.0/2"])
+        return
+
+    assert "score" not in results
+    assert results["tests"] == []
+    result.stdout.re_match_lines(
+        [
+            r"Submission is ungradable\. No grade was calculated\.",
+            r".*\| +Outcome +\|.*",
+            r".*\| +passed +\|.*",
+        ]
+    )
+    result.stdout.no_fnmatch_line("*Total Score*")
+    result.stdout.no_fnmatch_line("*Final Grade:*")
