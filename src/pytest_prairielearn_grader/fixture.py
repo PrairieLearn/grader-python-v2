@@ -47,6 +47,8 @@ DEFAULT_TIMEOUT = 1.0
 RESPONSE_GRACE = 0.5
 # Seconds to wait for the sandbox's process to exit after it closes the connection, to read why it stopped.
 STOPPED_PROCESS_WAIT = 1.0
+# Seconds to wait for the sandbox to stop during cleanup before killing it.
+CLEANUP_TIMEOUT = 5.0
 
 # Modes for the data files folder (see _make_data_files_dir). Everyone can read the files and list the
 # folders, and nobody can change them; only the owner (root, in the Docker image) can make them writable again.
@@ -465,8 +467,14 @@ class _SandboxBase:
             self._conn.close()
             self._conn = None
         if self.process is not None:
+            # On Linux this process is the sandbox's supervisor, which kills everything the sandbox
+            # started before it exits (see _process_supervisor). Elsewhere it's the sandbox itself.
             self.process.terminate()
-            self.process.join()
+            self.process.join(timeout=CLEANUP_TIMEOUT)
+            if self.process.exitcode is None:
+                logger.warning(f"The sandbox did not stop within {CLEANUP_TIMEOUT} seconds, so some of its processes may still be running.")
+                self.process.kill()
+                self.process.join(timeout=CLEANUP_TIMEOUT)
             self.process = None
         if self._data_files_dir is not None:
             _remove_data_files_dir(self._data_files_dir)
