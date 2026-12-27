@@ -19,6 +19,7 @@ from copy import deepcopy
 from multiprocessing.connection import Connection
 from typing import Any
 
+from pytest_prairielearn_grader._process_supervisor import fork_supervised
 from pytest_prairielearn_grader._source_feedback import SourceMap
 from pytest_prairielearn_grader._source_feedback import SyntaxDiagnostic
 from pytest_prairielearn_grader._source_feedback import format_runtime_traceback
@@ -710,7 +711,10 @@ def _serve(conn: Connection, worker_username: str | None, data_files_dir: str | 
     The loop ends when the grader closes its end (conn.recv() raises EOFError) or the process is
     terminated.
     """
-    # multiprocessing.Process has no preexec_fn, so the privilege drop is the first thing the child
+    # Only the sandbox returns from this; its supervisor stays behind to stop anything it leaves running.
+    if sys.platform == "linux":
+        fork_supervised(conn)
+    # multiprocessing.Process has no preexec_fn, so the privilege drop is the first thing the sandbox
     # does, before it reads or runs anything on the grader's behalf.
     if worker_username is not None and sys.platform != "win32":
         drop_privileges(worker_username)
