@@ -42,9 +42,9 @@ DataFixture = dict[str, Any]
 # interpreter instead of forking the grader's memory, which would break the sandbox's isolation.
 _MP_CONTEXT = multiprocessing.get_context("spawn")
 DEFAULT_TIMEOUT = 1.0
-# Extra time to wait for the start response, so that the sandbox's own
-# initialization timeout is reported instead of racing against the read timeout.
-START_RESPONSE_GRACE = 0.5
+# Extra time to wait for a response, so that the sandbox's own timeout is reported, along with
+# anything the student's code printed, instead of racing against the read timeout.
+RESPONSE_GRACE = 0.5
 # Seconds to wait for the sandbox's process to exit after it closes the connection, to read why it stopped.
 STOPPED_PROCESS_WAIT = 1.0
 
@@ -232,6 +232,7 @@ class _SandboxBase:
     data_files: dict[str, Path] | None
     _data_files_dir: Path | None
     _accumulated_stdout: list[str]
+    _test_stdout_start: int
     _server_failure: str | None
     _timed_out_call: str | None
 
@@ -259,6 +260,7 @@ class _SandboxBase:
         self._conn = None
         self._read_timeout = DEFAULT_TIMEOUT
         self._accumulated_stdout = []
+        self._test_stdout_start = 0
         self._server_failure = None
         self._timed_out_call = None
 
@@ -345,7 +347,7 @@ class _SandboxBase:
 
     def _read_start_response(self, initialization_timeout: float) -> ProcessStartResponse:
         """Read and return the ProcessStartResponse sent after the start message."""
-        self._read_timeout = initialization_timeout + START_RESPONSE_GRACE
+        self._read_timeout = initialization_timeout + RESPONSE_GRACE
         try:
             res: ProcessStartResponse = self._recv_message()
             if res.get("stdout"):
@@ -389,6 +391,9 @@ class _SandboxBase:
     ) -> StudentFunctionResponse:
         """Call a student function and return its protocol response.
 
+        A timed-out response includes what the function printed, unless the
+        sandbox couldn't respond (for example, in native code holding the GIL).
+
         A socket timeout is returned as ``FunctionStatusCode.TIMEOUT`` rather
         than raised. After a timeout, every later query on this sandbox raises
         SandboxStopped, because the student process may still write the
@@ -405,7 +410,7 @@ class _SandboxBase:
             kwargs_encoded=serialize_object_unsafe(kwargs),
             query_timeout=query_timeout,
         )
-        self._read_timeout = query_timeout
+        self._read_timeout = query_timeout + RESPONSE_GRACE
         self._send_json_object(json_message)
         try:
             data: StudentFunctionResponse = self._read_query_response()
@@ -419,8 +424,8 @@ class _SandboxBase:
                 "exception_message": None,
                 "traceback": None,
             }
-        # The student process also times out the call, and its reply can arrive before the socket
-        # read times out. Either way, the function may still be running, so stop the sandbox.
+        # Usually the student process times out the call and replies with its output. If it can't, the
+        # socket read times out. Either way, the function may still be running, so stop the sandbox.
         if data["status"] == FunctionStatusCode.TIMEOUT:
             self._timed_out_call = f"{format_call(function_name, args, kwargs)} timed out after {query_timeout} seconds"
             data["exception_message"] = f"{self._timed_out_call}."
@@ -446,6 +451,14 @@ class _SandboxBase:
     def get_accumulated_stdout(self) -> str:
         """Return all stdout captured from function calls made through this fixture."""
         return "".join(self._accumulated_stdout)
+
+    def _start_test_stdout(self) -> None:
+        """Start a new test, when several share this sandbox, so that it only shows its own output."""
+        self._test_stdout_start = len(self._accumulated_stdout)
+
+    def _get_test_stdout(self) -> str:
+        """Return the stdout captured during the current test."""
+        return "".join(self._accumulated_stdout[self._test_stdout_start :])
 
     def _cleanup(self) -> None:
         if self._conn is not None:

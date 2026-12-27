@@ -378,6 +378,9 @@ Control execution time for individual function calls:
 result = sandbox.query_function("slow_computation", data, query_timeout=2.0)
 ```
 
+If the call times out, the student still sees what their code printed before then, such as the
+epochs a training loop completed. Set `include_stdout_feedback=False` in `grading_data` to hide it.
+
 After any query times out, every later query on that sandbox raises `SandboxStopped`. The student
 code may still send the late answer, which would otherwise be read as the answer to the next call.
 So a timeout fails the rest of the test, and with a [module-scoped sandbox](#module-scoped-sandbox),
@@ -609,7 +612,9 @@ and points.
 
 ### Capturing and Testing Output
 
-Control whether student code output appears in feedback:
+By default, a test's feedback includes what the student's code printed, even if it then timed out
+or raised an error, including while the submission was loading. Use `include_stdout_feedback` to
+control this:
 
 ```python
 @pytest.mark.grading_data(name="With Output", points=2, include_stdout_feedback=True)
@@ -692,6 +697,9 @@ def test_increment_2(module_sandbox: StudentFixture) -> None:
 
 **Important**: With `module_sandbox`, student code is loaded once and shared across all tests
 in the module. Use regular `sandbox` for independent test execution.
+
+Each test's feedback shows only the output from its own calls. Anything printed while the student
+code was loading is shown with the first test that uses the sandbox.
 
 ### Testing Matplotlib Plots
 
