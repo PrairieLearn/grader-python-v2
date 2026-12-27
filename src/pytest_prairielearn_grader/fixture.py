@@ -1,5 +1,4 @@
 import base64
-import json
 import logging
 import multiprocessing
 import os
@@ -14,7 +13,17 @@ from multiprocessing.context import SpawnProcess
 from pathlib import Path
 from typing import Any
 from typing import NamedTuple
+from typing import TypeVar
 
+from ._protocol import MAX_REPLY_BYTES
+from ._protocol import MAX_REPLY_MIB
+from ._protocol import InvalidReplyError
+from ._protocol import SandboxFailureError
+from ._protocol import decode_function_response
+from ._protocol import decode_query_response
+from ._protocol import decode_setup_query_response
+from ._protocol import decode_setup_snapshot
+from ._protocol import decode_start_response
 from ._source_feedback import SourceRange
 from ._student_code_runner import _serve
 from .json_utils import from_json
@@ -24,9 +33,10 @@ from .utils import ProcessStartRequest
 from .utils import ProcessStartResponse
 from .utils import ProcessStatusCode
 from .utils import QueryStatusCode
-from .utils import ServerStatusCode
 from .utils import SetupQueryRequest
 from .utils import SetupQueryResponse
+from .utils import SetupSnapshotAck
+from .utils import SetupSnapshotEntry
 from .utils import StudentFunctionRequest
 from .utils import StudentFunctionResponse
 from .utils import StudentQueryRequest
@@ -35,6 +45,8 @@ from .utils import WorkspaceStartRequest
 from .utils import deserialize_object_unsafe
 from .utils import format_call
 from .utils import serialize_object_unsafe
+
+T = TypeVar("T")
 
 DataFixture = dict[str, Any]
 
@@ -144,6 +156,17 @@ class StudentFiles(NamedTuple):
     trailing_file: Path
     student_code_file: Path
     setup_code_file: Path
+
+
+def _no_response(error: Exception) -> ProcessStartResponse:
+    return {
+        "status": ProcessStatusCode.NO_RESPONSE,
+        "execution_error": type(error).__name__,
+        "execution_message": str(error),
+        "execution_traceback": "",
+        "stdout": "",
+        "stderr": "",
+    }
 
 
 class FeedbackFixture:
@@ -264,11 +287,28 @@ class _SandboxBase:
         self._server_failure = None
         self._timed_out_call = None
 
-    def _start_server(self, initialization_timeout: float, build_start_message: Callable[[], Any]) -> ProcessStartResponse:
-        """Spawn the child process, send the start message it builds, and read the start response."""
+    def _start_server(
+        self,
+        initialization_timeout: float,
+        build_start_message: Callable[[], Any],
+        after_send: Callable[[], None] | None = None,
+    ) -> ProcessStartResponse:
+        """Spawn the child process, send the start message it builds, and read the start response.
+
+        *after_send*, if given, runs between sending the start message and reading the start
+        response. The student fixture uses it to receive the setup snapshot and release the sandbox.
+        """
         self._start_subprocess()
         json_message = build_start_message()
+        # The snapshot and the start response both arrive after setup/student code, so allow the
+        # full initialization window for each read.
+        self._read_timeout = initialization_timeout + RESPONSE_GRACE
         self._send_json_object(json_message)
+        if after_send is not None:
+            try:
+                after_send()
+            except Exception as e:
+                return _no_response(e)
         return self._read_start_response(initialization_timeout)
 
     def _assert_process_running(self) -> None:
@@ -280,18 +320,31 @@ class _SandboxBase:
         assert self._conn is not None, "Pipe is not connected. Please start the sandbox server first."
         self._conn.send(json_object)
 
-    def _recv_message(self) -> Any:
-        """Read one message from the pipe, waiting up to the current read timeout for it to arrive."""
+    def _recv_reply(self, decode: Callable[[bytes], T]) -> T:
+        """Read one reply from the pipe, waiting up to the current read timeout for it to arrive.
+
+        Student code runs in the process that sends it, so this must never use Connection.recv(), which
+        unpickles. An invalid reply stops the sandbox, since later ones can't be trusted to match their query.
+        """
         assert self._conn is not None, "Pipe is not connected. Please start the sandbox server first."
         if not self._conn.poll(self._read_timeout):
             raise TimeoutError("Pipe read timed out.")
         try:
-            return self._conn.recv()
-        except EOFError as e:
-            # The child closed its end without sending a reply, i.e. its process stopped.
+            return decode(self._conn.recv_bytes(MAX_REPLY_BYTES))
+        except SandboxFailureError as e:
+            self._server_failure = f"The sandbox stopped unexpectedly, so later queries won't work: {e}"
+        except InvalidReplyError as e:
+            self._server_failure = f"The sandbox sent an invalid reply: {e}."
+        except OSError as e:
+            # recv_bytes closes the connection and raises this, with no errno, for a reply over the limit.
+            if str(e) == "bad message length":
+                self._server_failure = f"The sandbox sent a reply larger than the {MAX_REPLY_MIB} MiB limit."
+            else:
+                # The child closed its end without sending a whole reply, i.e. its process stopped.
+                self._server_failure = self._describe_stopped_sandbox()
+        except EOFError:
             self._server_failure = self._describe_stopped_sandbox()
-            self._assert_no_server_failure()
-            raise RuntimeError(self._server_failure) from e  # unreachable: the assert above raises
+        raise RuntimeError(self._server_failure)
 
     def _describe_stopped_sandbox(self) -> str:
         """Say why the sandbox closed the connection, from how its process exited."""
@@ -311,18 +364,6 @@ class _SandboxBase:
             raise RuntimeError(self._server_failure)
         if self._timed_out_call is not None:
             raise SandboxStopped(self._timed_out_call)
-
-    def _read_query_response(self) -> Any:
-        """Read a response to a query, raising a clear error if the server failed and closed the connection."""
-        data = self._recv_message()
-        if data.get("status") == ServerStatusCode.FAILURE:
-            self._server_failure = f"The sandbox stopped unexpectedly, so later queries won't work: {data['message']}"
-            self._assert_no_server_failure()
-        # A successful query or function call sends its value as a JSON string; decode it back to a
-        # structure so the response matches what callers (and from_json) expect.
-        if data.get("status") == QueryStatusCode.SUCCESS:
-            data["value"] = json.loads(data["value"])
-        return data
 
     def _start_subprocess(self) -> None:
         """Spawn the runner child process and store it in ``self.process``."""
@@ -349,18 +390,11 @@ class _SandboxBase:
         """Read and return the ProcessStartResponse sent after the start message."""
         self._read_timeout = initialization_timeout + RESPONSE_GRACE
         try:
-            res: ProcessStartResponse = self._recv_message()
+            res = self._recv_reply(decode_start_response)
             if res.get("stdout"):
                 self._accumulated_stdout.append(res["stdout"])
         except Exception as e:
-            res = {
-                "status": ProcessStatusCode.NO_RESPONSE,
-                "execution_error": type(e).__name__,
-                "execution_message": str(e),
-                "execution_traceback": "",
-                "stdout": "",
-                "stderr": "",
-            }
+            res = _no_response(e)
         return res
 
     def query_raw(self, var_to_query: str, *, query_timeout: float = DEFAULT_TIMEOUT) -> StudentQueryResponse:
@@ -370,7 +404,7 @@ class _SandboxBase:
         self._read_timeout = query_timeout
         self._send_json_object(json_message)
         try:
-            data: StudentQueryResponse = self._read_query_response()
+            data = self._recv_reply(decode_query_response)
         except TimeoutError as error:
             self._timed_out_call = f"the query for '{var_to_query}' timed out after {query_timeout} seconds"
             raise TimeoutError(f"The query for '{var_to_query}' timed out after {query_timeout} seconds.") from error
@@ -394,7 +428,7 @@ class _SandboxBase:
         A timed-out response includes what the function printed, unless the
         sandbox couldn't respond (for example, in native code holding the GIL).
 
-        A socket timeout is returned as ``FunctionStatusCode.TIMEOUT`` rather
+        A pipe timeout is returned as ``FunctionStatusCode.TIMEOUT`` rather
         than raised. After a timeout, every later query on this sandbox raises
         SandboxStopped, because the student process may still write the
         timed-out request's response.
@@ -413,7 +447,7 @@ class _SandboxBase:
         self._read_timeout = query_timeout + RESPONSE_GRACE
         self._send_json_object(json_message)
         try:
-            data: StudentFunctionResponse = self._read_query_response()
+            data = self._recv_reply(decode_function_response)
         except TimeoutError as error:
             data = {
                 "status": FunctionStatusCode.TIMEOUT,
@@ -425,7 +459,7 @@ class _SandboxBase:
                 "traceback": None,
             }
         # Usually the student process times out the call and replies with its output. If it can't, the
-        # socket read times out. Either way, the function may still be running, so stop the sandbox.
+        # pipe read times out. Either way, the function may still be running, so stop the sandbox.
         if data["status"] == FunctionStatusCode.TIMEOUT:
             self._timed_out_call = f"{format_call(function_name, args, kwargs)} timed out after {query_timeout} seconds"
             data["exception_message"] = f"{self._timed_out_call}."
@@ -478,6 +512,7 @@ class StudentFixture(_SandboxBase):
     trailing_file: Path
     student_code_file: Path
     setup_code_file: Path
+    _setup_snapshot: dict[str, SetupSnapshotEntry] | None
 
     def __init__(
         self,
@@ -507,6 +542,7 @@ class StudentFixture(_SandboxBase):
         self.student_code_file = file_names.student_code_file
         self.setup_code_file = file_names.setup_code_file
         self.notebook_cell_tag = notebook_cell_tag
+        self._setup_snapshot = None
 
     def start_student_code_server(self, *, initialization_timeout: float = DEFAULT_TIMEOUT) -> ProcessStartResponse:
         if self.worker_username is not None:
@@ -565,22 +601,51 @@ class StudentFixture(_SandboxBase):
                 helper_modules=self.helper_modules,
             )
 
-        return self._start_server(initialization_timeout, build_start_message)
+        return self._start_server(initialization_timeout, build_start_message, after_send=self._receive_setup_snapshot)
 
-    def query_setup_raw(self, var_to_query: str) -> SetupQueryResponse:
+    def _receive_setup_snapshot(self) -> None:
+        """Store the setup snapshot and acknowledge it, which releases the sandbox to run student code."""
+        self._setup_snapshot = self._recv_reply(decode_setup_snapshot)["variables"]
+        ack: SetupSnapshotAck = {"message_type": "setup_snapshot_ack"}
+        self._send_json_object(ack)
+
+    def query_setup_raw(self, var_to_query: str, *, query_timeout: float = DEFAULT_TIMEOUT) -> SetupQueryResponse:
+        """Ask the sandbox for a setup variable as JSON. Never deserialize dill from this response."""
         self._assert_no_server_failure()
         self._assert_process_running()
         json_message: SetupQueryRequest = {"message_type": MessageType.QUERY_SETUP, "var": var_to_query}
+        self._read_timeout = query_timeout
         self._send_json_object(json_message)
-        data: SetupQueryResponse = self._recv_message()
-        return data
+        try:
+            return self._recv_reply(decode_setup_query_response)
+        except TimeoutError as error:
+            # The reply may still arrive, and a later query would read it as its own answer.
+            self._timed_out_call = f"the query for setup variable '{var_to_query}' timed out after {query_timeout} seconds"
+            raise TimeoutError(f"The query for setup variable '{var_to_query}' timed out after {query_timeout} seconds.") from error
 
-    def query_setup(self, var_to_query: str) -> Any:
-        """Queries a variable from the setup code and returns its value."""
-        response = self.query_setup_raw(var_to_query)
-        if response["status"] == "not_found":
-            raise NameError(f"Query for setup variable '{var_to_query}' failed")
-        return deserialize_object_unsafe(response["value_encoded"])
+    def query_setup(self, var_to_query: str, *, query_timeout: float = DEFAULT_TIMEOUT) -> Any:
+        """
+        Return a value from the setup code.
+
+        Values JSON can't represent, such as functions, were dill-encoded before student code
+        started, so they hold nothing from the student and are read from that stored snapshot.
+        Other values stay in the sandbox and are sent as JSON when queried. Student code that gets
+        around the sandbox could change these, but it can't run code in the grader this way.
+        """
+        assert self._setup_snapshot is not None, "Setup variables are not available. Please start the student code server first."
+        snapshot_entry = self._setup_snapshot.get(var_to_query)
+        if snapshot_entry is not None:
+            if snapshot_entry["status"] == QueryStatusCode.NOT_SERIALIZABLE:
+                raise TypeError(f"Setup variable '{var_to_query}' could not be serialized with dill: {snapshot_entry['error']}")
+            return deserialize_object_unsafe(snapshot_entry["value_encoded"])
+
+        response = self.query_setup_raw(var_to_query, query_timeout=query_timeout)
+        match response["status"]:
+            case QueryStatusCode.NOT_FOUND:
+                raise NameError(f"Query for setup variable '{var_to_query}' failed")
+            case QueryStatusCode.NOT_SERIALIZABLE:
+                raise TypeError(f"Setup variable '{var_to_query}' could not be serialized as JSON: {response['error']}")
+        return from_json(response["value"])
 
     def student_source(self) -> str:
         """Return the source code the student submitted.
