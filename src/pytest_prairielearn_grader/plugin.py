@@ -76,12 +76,23 @@ class SandboxStartupFailed(Failed):
     shows it to the student as it is instead of wrapping it in another exception header.
     """
 
+    # What the code printed before the startup failed.
+    stdout: str = ""
+
     def __init__(self, msg: str | None = None, pytrace: bool = False) -> None:
         super().__init__(msg, pytrace)
 
 
 class SyntaxBlockedTest(SandboxStartupFailed):
     """A startup failure already explained in the submission-level feedback."""
+
+
+class ModuleInitError(NamedTuple):
+    """Why a module sandbox failed to start, shown once for all the tests that use it."""
+
+    message: str
+    ungradable_syntax: bool
+    stdout: str
 
 
 class TestResult(NamedTuple):
@@ -555,6 +566,19 @@ def _handle_sandbox_startup_errors(
         pytest.fail(f"Unexpected status from student code server: {response_status}", pytrace=False)
 
 
+def _check_sandbox_startup(
+    request: pytest.FixtureRequest,
+    response: ProcessStartResponse,
+    initialization_timeout: float,
+) -> None:
+    """Raise an error, including anything the code printed, if the sandbox failed to start."""
+    try:
+        _handle_sandbox_startup_errors(request, response, initialization_timeout)
+    except SandboxStartupFailed as e:
+        e.stdout = response["stdout"]
+        raise
+
+
 def _record_syntax_error_as_ungradable(
     request: pytest.FixtureRequest,
     response: ProcessStartResponse,
@@ -601,11 +625,10 @@ def _start_and_yield_sandbox(
     Handles cleanup in the finally block.
     """
     try:
-        # TODO make sure to read student output and include in the exception message
         # TODO also get this configuration by reading from the marker
         logger.debug(f"Starting sandbox for {request.node.nodeid} with timeout {initialization_timeout}s")
         response = fixture.start_student_code_server(initialization_timeout=initialization_timeout)
-        _handle_sandbox_startup_errors(request, response, initialization_timeout)
+        _check_sandbox_startup(request, response, initialization_timeout)
         logger.debug(f"Sandbox started successfully for {request.node.nodeid}")
 
         yield fixture
@@ -804,7 +827,7 @@ def workspace_sandbox(request: pytest.FixtureRequest, data_json: dict[str, Any] 
 
     try:
         response = fixture.start_workspace_server(initialization_timeout=initialization_timeout)
-        _handle_sandbox_startup_errors(request, response, initialization_timeout)
+        _check_sandbox_startup(request, response, initialization_timeout)
         yield fixture
     finally:
         fixture._cleanup()
@@ -879,17 +902,17 @@ def module_sandbox(request: pytest.FixtureRequest, data_json: dict[str, Any] | N
         # Check if we already recorded an initialization error for this module/file
         if cache_key in plugin.module_init_errors:
             logger.debug(f"Found cached initialization error for {cache_key}")
-            error_message, ungradable_syntax = plugin.module_init_errors[cache_key]
-            if ungradable_syntax:
-                raise SyntaxBlockedTest(error_message)
-            pytest.fail(error_message, pytrace=False)
+            init_error = plugin.module_init_errors[cache_key]
+            if init_error.ungradable_syntax:
+                raise SyntaxBlockedTest(init_error.message)
+            pytest.fail(init_error.message, pytrace=False)
 
         # Create new sandbox and cache it
         fixture, initialization_timeout = _initialize_sandbox_fixture(request, data_json, student_files)
 
         try:
             response = fixture.start_student_code_server(initialization_timeout=initialization_timeout)
-            _handle_sandbox_startup_errors(request, response, initialization_timeout)
+            _check_sandbox_startup(request, response, initialization_timeout)
 
             # Cache the fixture for reuse within this module
             plugin.module_sandbox_cache[cache_key] = fixture
@@ -899,16 +922,25 @@ def module_sandbox(request: pytest.FixtureRequest, data_json: dict[str, Any] | N
             # Note: We catch BaseException because pytest.fail() raises Failed which inherits from BaseException, not Exception
             error_message = f"Module sandbox initialization failed for {student_code_file.name}: {e!s}"
             logger.debug(f"Storing initialization error for {cache_key}: {error_message}")
-            plugin.module_init_errors[cache_key] = (error_message, isinstance(e, SyntaxBlockedTest))
+            stdout = e.stdout if isinstance(e, SandboxStartupFailed) and _shows_stdout(request.node) else ""
+            plugin.module_init_errors[cache_key] = ModuleInitError(error_message, isinstance(e, SyntaxBlockedTest), stdout)
             fixture._cleanup()
             # Re-raise for this test
             raise
     else:
         logger.debug(f"Cache hit for {cache_key}, reusing existing module sandbox")
+        # Earlier tests already showed the output so far.
+        plugin.module_sandbox_cache[cache_key]._start_test_stdout()
 
     # Return the cached sandbox (shared across all tests for this student file)
     return plugin.module_sandbox_cache[cache_key]
     # Note: We don't cleanup here - cleanup happens at module teardown via pytest_sessionfinish
+
+
+def _shows_stdout(item: pytest.Item) -> bool:
+    """Whether the test's feedback includes the student's output (the default)."""
+    marker = item.get_closest_marker("grading_data")
+    return marker is None or marker.kwargs.get("include_stdout_feedback", True)
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -1037,7 +1069,7 @@ class ResultCollectorPlugin:
     student_feedback_data: dict[str, FeedbackFixture]
     grading_data: dict[str, Any]
     module_sandbox_cache: dict[tuple[str, str], StudentFixture]
-    module_init_errors: dict[tuple[str, str], tuple[str, bool]]
+    module_init_errors: dict[tuple[str, str], ModuleInitError]
     syntax_error_details: dict[str, str]
     format_errors: list[str]  # Stores format errors (e.g., SyntaxError) that make a submission ungradable
     collection_errors: list[str]  # Stores test collection errors (grader-side failures)
@@ -1087,24 +1119,24 @@ class ResultCollectorPlugin:
 
         # Make a report for the setup phase, replace with the call phase if it happens later
         if report.when == "setup":
-            self.collected_results[report.nodeid] = TestResult(report=report, call=call, stdout="")
+            startup_error = call.excinfo.value if call.excinfo is not None else None
+            startup_stdout = startup_error.stdout if isinstance(startup_error, SandboxStartupFailed) else ""
+            self.collected_results[report.nodeid] = TestResult(report=report, call=call, stdout=startup_stdout)
             # Add a default outcome if not already set
 
         elif report.when == "call":
-            # Get accumulated stdout from the student fixture if available
-            accumulated_stdout = ""
-            funcargs = getattr(item, "funcargs", None)
-            if funcargs and ("sandbox" in funcargs or "workspace_sandbox" in funcargs):
-                fixture_name = "sandbox" if "sandbox" in funcargs else "workspace_sandbox"
+            # Get this test's stdout from the student fixture if available
+            test_stdout = ""
+            funcargs = getattr(item, "funcargs", None) or {}
+            for fixture_name in ("sandbox", "workspace_sandbox", "module_sandbox"):
                 student_fixture = funcargs.get(fixture_name)
-                if student_fixture and hasattr(student_fixture, "get_accumulated_stdout"):
-                    stdout_content = student_fixture.get_accumulated_stdout()
-                    if stdout_content.strip():  # Only store if there's actual content
-                        accumulated_stdout = stdout_content
+                if isinstance(student_fixture, StudentFixture | WorkspaceFixture):
+                    test_stdout = student_fixture._get_test_stdout()
+                    break
 
             # pytest also calls this hook for each subtest, with the subtest's call info,
             # so pytest_runtest_logreport decides where the result goes.
-            self.pending_calls[report.nodeid] = TestResult(report=report, call=call, stdout=accumulated_stdout)
+            self.pending_calls[report.nodeid] = TestResult(report=report, call=call, stdout=test_stdout)
 
         fixture = None
         # This code section appears to be unused legacy code
@@ -1230,7 +1262,7 @@ class ResultCollectorPlugin:
 
             # Check if stdout feedback should be included (default True)
             include_stdout_feedback = grading_data.get("include_stdout_feedback", True)
-            if include_stdout_feedback and test_result.stdout:
+            if include_stdout_feedback and test_result.stdout.strip():
                 feedback_obj.add_message(f"Student code output:{os.linesep}{test_result.stdout}")
 
             res_obj = feedback_obj.to_dict()
@@ -1244,8 +1276,8 @@ class ResultCollectorPlugin:
 
             # Check if this test failed due to a module initialization error
             # If so, clear the message since it will be shown in the top-level output
-            for (module_name, _file_path), (_, ungradable_syntax) in self.module_init_errors.items():
-                if not ungradable_syntax and nodeid.startswith(module_name.split(".")[-1]):
+            for (module_name, _file_path), init_error in self.module_init_errors.items():
+                if not init_error.ungradable_syntax and nodeid.startswith(module_name.split(".")[-1]):
                     # This test is from a module with an init error, clear the repetitive message
                     res_obj["message"] = ""
 
@@ -1331,7 +1363,12 @@ class ResultCollectorPlugin:
         res_dict["tests"] = [] if has_syntax_blocked_test else final_results
 
         # Add top-level output message if there were any module initialization errors
-        error_messages = [message for message, ungradable_syntax in self.module_init_errors.values() if not ungradable_syntax]
+        error_messages = []
+        for init_error in self.module_init_errors.values():
+            if not init_error.ungradable_syntax:
+                error_messages.append(init_error.message)
+                if init_error.stdout.strip():
+                    error_messages.append(f"Student code output:\n{init_error.stdout}")
         if error_messages:
             res_dict["output"] = "Module initialization errors:\n" + "\n".join(error_messages)
 

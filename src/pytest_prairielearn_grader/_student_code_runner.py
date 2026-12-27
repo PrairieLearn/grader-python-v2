@@ -7,6 +7,7 @@ import linecache
 import os
 import pathlib
 import sys
+import time
 import types
 from collections.abc import Callable
 from collections.abc import Mapping
@@ -149,9 +150,13 @@ def student_function_runner(
             return student_function(*args_tup, **kwargs_dict)
 
         with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
+            deadline = time.monotonic() + timeout
             future = executor.submit(student_function_temp)
             try:
                 result = future.result(timeout=timeout)
+                # Code that holds the GIL can finish late without the wait above timing out.
+                if time.monotonic() > deadline:
+                    raise concurrent.futures.TimeoutError
             except concurrent.futures.TimeoutError:
                 execution_error = TimeoutError(f"Function timed out after {timeout} seconds")
                 timed_out = True
