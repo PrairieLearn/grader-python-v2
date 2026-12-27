@@ -34,6 +34,22 @@ mv "$STUDENT_DIR" "$MERGE_DIR/test_student/student"
 mv $TEST_DIR/* $MERGE_DIR/test_student/
 mv $MERGE_DIR/test_student/test_student.py $MERGE_DIR/test_student.py
 
+# /grade is mounted from the host, so its owner's uid may match ag's. Stop student code from replacing
+# anything in it, such as the results folder, or changing serverFilesCourse, which the grader imports
+# from. Everyone can still pass through /grade, since the sandbox needs to reach student/ and
+# serverFilesCourse. -h changes a symlink itself, so a broken one isn't an error.
+protect_job_dir() {
+    chown -Rh root:root "$JOB_DIR" || return 1
+    chmod -R go-w "$JOB_DIR" || return 1
+    chmod go+rx "$JOB_DIR"
+}
+
+if ! protect_job_dir; then
+    echo '{"succeeded": false, "score": 0.0, "message": "The autograder could not protect its grading folder. Please contact course staff and have them check the logs for this submission."}' > "$OUT_DIR/results.json"
+    echo "ERROR: could not protect $JOB_DIR"
+    exit 1
+fi
+
 # Student code runs as ag, whose uid may match the owner of files mounted from the host. Stop it from
 # changing the tests and the submission, since tests read them after student code has run (for
 # example, a data file the tests_dir fixture reads to compute expected values).
